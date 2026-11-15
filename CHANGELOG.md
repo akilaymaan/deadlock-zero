@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- Wait-for graph labels no longer overlap. Deadlock cycle members are laid out in cycle order, so the cycle draws as a ring instead of every edge crossing the centre. Each edge label is placed where it clears other labels and nodes. Nodes are sized to fit their names, and very long names are shortened with a hover tooltip. The legend now sits below the canvas instead of covering nodes.
+
 ## [0.2.0] - 2026-10-16
 
 First public release.

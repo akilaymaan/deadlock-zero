@@ -13,6 +13,103 @@ interface LockGraphCanvasProps {
 interface PositionedNode extends GraphNode {
   x: number;
   y: number;
+  /** Half the drawn width: the circle radius for workers, half the box width for locks. */
+  halfWidth: number;
+  halfHeight: number;
+  displayLabel: string;
+}
+
+interface Box {
+  cx: number;
+  cy: number;
+  w: number;
+  h: number;
+}
+
+// Approximate glyph advances for the SVG text classes below (12px JetBrains Mono, 10.5px Inter).
+const NODE_CHAR_WIDTH = 7.2;
+const EDGE_LABEL_CHAR_WIDTH = 5.6;
+const WORKER_RADIUS = { min: 38, max: 66 };
+const LOCK_HALF_WIDTH = { min: 62, max: 100 };
+const LOCK_HALF_HEIGHT = 27;
+const NODE_TEXT_PADDING = 14;
+// Distance the deadlock ring is drawn outside the node outline.
+const CYCLE_RING_OFFSET = 8;
+// Positions along an edge (Bezier parameter t) tried for its label, best first.
+const LABEL_POSITIONS = [0.5, 0.4, 0.6, 0.32, 0.68, 0.25, 0.75];
+
+const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
+
+function truncateLabel(label: string, maxChars: number): string {
+  return label.length <= maxChars ? label : `${label.slice(0, Math.max(1, maxChars - 1))}…`;
+}
+
+/** The label to draw (truncated if it cannot fit at the maximum size) and the half width it needs. */
+function measureNode(node: GraphNode): Pick<PositionedNode, 'halfWidth' | 'displayLabel'> {
+  const { min, max } = node.type === 'WORKER' ? WORKER_RADIUS : LOCK_HALF_WIDTH;
+  const maxChars = Math.floor((2 * max - NODE_TEXT_PADDING) / NODE_CHAR_WIDTH);
+  const displayLabel = truncateLabel(node.label, maxChars);
+  return {
+    displayLabel,
+    halfWidth: clamp(Math.ceil((displayLabel.length * NODE_CHAR_WIDTH + NODE_TEXT_PADDING) / 2), min, max),
+  };
+}
+
+/**
+ * Orders nodes around the layout ellipse. Members of each deadlock cycle are placed consecutively in
+ * cycle order, so the cycle is drawn as a ring whose edges run between neighbours instead of all
+ * crossing the centre. Remaining nodes follow depth-first so connected nodes stay close together.
+ */
+function layoutOrder(nodes: GraphNode[], edges: GraphEdge[], cycles: DeadlockCycle[]): GraphNode[] {
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  const neighbours = new Map<string, string[]>(nodes.map((node) => [node.id, []]));
+  for (const edge of edges) {
+    if (!byId.has(edge.from) || !byId.has(edge.to)) continue;
+    neighbours.get(edge.from)?.push(edge.to);
+    neighbours.get(edge.to)?.push(edge.from);
+  }
+
+  const ordered: GraphNode[] = [];
+  const seen = new Set<string>();
+  const place = (id: string): boolean => {
+    const node = byId.get(id);
+    if (!node || seen.has(id)) return false;
+    seen.add(id);
+    ordered.push(node);
+    return true;
+  };
+
+  for (const cycle of cycles) {
+    for (const id of cycle.cycleNodes) place(id);
+  }
+  for (const start of nodes) {
+    const stack = [start.id];
+    while (stack.length > 0) {
+      const id = stack.pop() as string;
+      if (!place(id)) continue;
+      const next = neighbours.get(id) ?? [];
+      for (let i = next.length - 1; i >= 0; i -= 1) {
+        if (!seen.has(next[i])) stack.push(next[i]);
+      }
+    }
+  }
+  return ordered;
+}
+
+/** Distance from a node's centre to just outside its outline (and cycle ring) along a unit direction. */
+function outlineDistance(node: PositionedNode, ux: number, uy: number): number {
+  const ring = node.inCycle ? CYCLE_RING_OFFSET : 0;
+  const gap = 4;
+  if (node.type === 'WORKER') return node.halfWidth + ring + gap;
+  const hw = node.halfWidth + ring + gap;
+  const hh = node.halfHeight + ring + gap;
+  return Math.min(ux === 0 ? Infinity : hw / Math.abs(ux), uy === 0 ? Infinity : hh / Math.abs(uy));
+}
+
+function overlapArea(a: Box, b: Box, margin: number): number {
+  const ox = (a.w + b.w) / 2 + margin - Math.abs(a.cx - b.cx);
+  const oy = (a.h + b.h) / 2 + margin - Math.abs(a.cy - b.cy);
+  return ox > 0 && oy > 0 ? ox * oy : 0;
 }
 
 export const LockGraphCanvas: React.FC<LockGraphCanvasProps> = ({
@@ -32,18 +129,31 @@ export const LockGraphCanvas: React.FC<LockGraphCanvasProps> = ({
 
   // Space nodes generously so labels and edges never crowd each other
   const positionedNodes: PositionedNode[] = useMemo(() => {
-    const count = Math.max(nodes.length, 1);
+    const ordered = layoutOrder(nodes, edges, cycles);
+    const count = Math.max(ordered.length, 1);
+    const measured = ordered.map(measureNode);
+    // Every node of a type shares the size its longest label needs, so the graph reads evenly.
+    const sharedHalfWidth = { WORKER: 0, RESOURCE: 0 };
+    ordered.forEach((node, index) => {
+      sharedHalfWidth[node.type] = Math.max(sharedHalfWidth[node.type], measured[index].halfWidth);
+    });
+    // Keep the top and bottom nodes, including their cycle ring, inside the canvas.
+    const tallestHalf = Math.max(sharedHalfWidth.WORKER, LOCK_HALF_HEIGHT) + CYCLE_RING_OFFSET;
     const radiusX = Math.min(285, 165 + count * 22);
-    const radiusY = Math.min(175, 115 + count * 14);
-    return nodes.map((node, index) => {
+    const radiusY = Math.min(175, 115 + count * 14, centerY - tallestHalf - 12);
+    return ordered.map((node, index) => {
       const angle = (2 * Math.PI * index) / count - Math.PI / 2;
+      const halfWidth = sharedHalfWidth[node.type];
       return {
         ...node,
+        displayLabel: measured[index].displayLabel,
+        halfWidth,
+        halfHeight: node.type === 'WORKER' ? halfWidth : LOCK_HALF_HEIGHT,
         x: Math.round(centerX + radiusX * Math.cos(angle)),
         y: Math.round(centerY + radiusY * Math.sin(angle)),
       };
     });
-  }, [nodes, centerX, centerY]);
+  }, [nodes, edges, cycles, centerX, centerY]);
 
   const nodeMap = useMemo(() => {
     const map = new Map<string, PositionedNode>();
@@ -52,6 +162,84 @@ export const LockGraphCanvas: React.FC<LockGraphCanvasProps> = ({
     }
     return map;
   }, [positionedNodes]);
+
+  // Edge paths plus label positions. Each label takes the first spot along its edge that does not
+  // overlap a label placed before it or any node; if none is free it takes the least-overlapping one.
+  const edgeLayouts = useMemo(() => {
+    const nodeBoxes: Box[] = positionedNodes.map((node) => {
+      const ring = node.inCycle ? CYCLE_RING_OFFSET : 0;
+      return { cx: node.x, cy: node.y, w: 2 * (node.halfWidth + ring), h: 2 * (node.halfHeight + ring) };
+    });
+    const placedLabels: Box[] = [];
+
+    return edges.flatMap((edge, idx) => {
+      const source = nodeMap.get(edge.from);
+      const target = nodeMap.get(edge.to);
+      if (!source || !target) return [];
+
+      const hasReverseEdge = edges.some(
+        (other, otherIdx) =>
+          otherIdx !== idx && other.from === edge.to && other.to === edge.from,
+      );
+
+      const dx = target.x - source.x;
+      const dy = target.y - source.y;
+      const dist = Math.hypot(dx, dy) || 1;
+      const ux = dx / dist;
+      const uy = dy / dist;
+      const nx = -uy;
+      const ny = ux;
+
+      const padStart = outlineDistance(source, ux, uy);
+      const padEnd = outlineDistance(target, ux, uy);
+
+      const curveOffset = hasReverseEdge ? 32 : 0;
+      const startX = source.x + ux * padStart + nx * (curveOffset * 0.25);
+      const startY = source.y + uy * padStart + ny * (curveOffset * 0.25);
+      const endX = target.x - ux * padEnd + nx * (curveOffset * 0.25);
+      const endY = target.y - uy * padEnd + ny * (curveOffset * 0.25);
+
+      const ctrlX = (startX + endX) / 2 + nx * curveOffset;
+      const ctrlY = (startY + endY) / 2 + ny * curveOffset;
+
+      const text = `${edge.relation === 'HOLDS' ? 'holds lock' : 'waiting for'} (L${edge.line})`;
+      const labelWidth = Math.round(text.length * EDGE_LABEL_CHAR_WIDTH + 18);
+      let label: Box = { cx: 0, cy: 0, w: labelWidth, h: 19 };
+      let bestCost = Infinity;
+      for (const t of LABEL_POSITIONS) {
+        const s = 1 - t;
+        const candidate: Box = {
+          cx: s * s * startX + 2 * s * t * ctrlX + t * t * endX,
+          cy: s * s * startY + 2 * s * t * ctrlY + t * t * endY,
+          w: labelWidth,
+          h: 19,
+        };
+        let cost = 0;
+        for (const other of placedLabels) cost += overlapArea(candidate, other, 4);
+        for (const other of nodeBoxes) cost += overlapArea(candidate, other, 2);
+        if (cost < bestCost) {
+          label = candidate;
+          bestCost = cost;
+        }
+        if (cost === 0) break;
+      }
+      placedLabels.push(label);
+
+      return [{
+        key: `${edge.from}->${edge.to}:${edge.relation}:${idx}`,
+        edge,
+        pathData: `M ${startX} ${startY} Q ${ctrlX} ${ctrlY} ${endX} ${endY}`,
+        stroke: edge.inCycle ? '#f43f5e' : edge.relation === 'HOLDS' ? '#10b981' : '#f59e0b',
+        markerEnd: edge.inCycle
+          ? 'url(#arrow-cycle)'
+          : edge.relation === 'HOLDS'
+            ? 'url(#arrow-holds)'
+            : 'url(#arrow-waits)',
+        label,
+        text,
+      }];
+    });
+  }, [edges, nodeMap, positionedNodes]);
 
   const activeNode = useMemo(() => {
     const targetId = hoveredNodeId ?? selectedNodeId;
@@ -181,103 +369,59 @@ export const LockGraphCanvas: React.FC<LockGraphCanvasProps> = ({
             }}
           >
             {/* Directed Edges */}
-            {edges.map((edge, idx) => {
-              const source = nodeMap.get(edge.from);
-              const target = nodeMap.get(edge.to);
-              if (!source || !target) return null;
-
-              const hasReverseEdge = edges.some(
-                (other, otherIdx) =>
-                  otherIdx !== idx && other.from === edge.to && other.to === edge.from,
-              );
-
-              const dx = target.x - source.x;
-              const dy = target.y - source.y;
-              const dist = Math.hypot(dx, dy) || 1;
-              const ux = dx / dist;
-              const uy = dy / dist;
-              const nx = -uy;
-              const ny = ux;
-
-              const padStart = source.type === 'WORKER' ? 42 : 58;
-              const padEnd = target.type === 'WORKER' ? 46 : 62;
-
-              const curveOffset = hasReverseEdge ? 32 : 0;
-              const startX = source.x + ux * padStart + nx * (curveOffset * 0.25);
-              const startY = source.y + uy * padStart + ny * (curveOffset * 0.25);
-              const endX = target.x - ux * padEnd + nx * (curveOffset * 0.25);
-              const endY = target.y - uy * padEnd + ny * (curveOffset * 0.25);
-
-              const ctrlX = (startX + endX) / 2 + nx * curveOffset;
-              const ctrlY = (startY + endY) / 2 + ny * curveOffset;
-              const labelX = (startX + 2 * ctrlX + endX) / 4;
-              const labelY = (startY + 2 * ctrlY + endY) / 4 - 8;
-
-              const stroke = edge.inCycle
-                ? '#f43f5e'
-                : edge.relation === 'HOLDS'
-                  ? '#10b981'
-                  : '#f59e0b';
-              const markerEnd = edge.inCycle
-                ? 'url(#arrow-cycle)'
-                : edge.relation === 'HOLDS'
-                  ? 'url(#arrow-holds)'
-                  : 'url(#arrow-waits)';
-
-              const pathData = `M ${startX} ${startY} Q ${ctrlX} ${ctrlY} ${endX} ${endY}`;
-              const friendlyRelation =
-                edge.relation === 'HOLDS' ? 'holds lock' : 'waiting for';
-
-              return (
-                <g key={`${edge.from}->${edge.to}:${edge.relation}:${idx}`}>
-                  {edge.inCycle && (
-                    <path
-                      d={pathData}
-                      fill="none"
-                      stroke="#f43f5e"
-                      strokeWidth={7}
-                      strokeOpacity={0.14}
-                    />
-                  )}
+            {edgeLayouts.map(({ key, edge, pathData, stroke, markerEnd }) => (
+              <g key={key}>
+                {edge.inCycle && (
                   <path
                     d={pathData}
                     fill="none"
-                    stroke={stroke}
-                    strokeOpacity={1}
-                    strokeWidth={edge.inCycle ? 3 : 2.25}
-                    className={
-                      edge.inCycle
-                        ? 'animate-dash-flow'
-                        : edge.relation === 'WAITS_FOR'
-                          ? 'animate-wait-dash'
-                          : undefined
-                    }
-                    markerEnd={markerEnd}
+                    stroke="#f43f5e"
+                    strokeWidth={7}
+                    strokeOpacity={0.14}
                   />
-                  <g transform={`translate(${labelX}, ${labelY})`}>
-                    <rect
-                      x={-52}
-                      y={-11}
-                      width={104}
-                      height={19}
-                      rx={6}
-                      fill="#090D16"
-                      fillOpacity={0.94}
-                      stroke={stroke}
-                      strokeOpacity={0.45}
-                      strokeWidth={1}
-                    />
-                    <text
-                      y={2}
-                      textAnchor="middle"
-                      className="text-[10.5px] font-sans font-medium fill-slate-200 pointer-events-none"
-                    >
-                      {friendlyRelation} (L{edge.line})
-                    </text>
-                  </g>
-                </g>
-              );
-            })}
+                )}
+                <path
+                  d={pathData}
+                  fill="none"
+                  stroke={stroke}
+                  strokeOpacity={1}
+                  strokeWidth={edge.inCycle ? 3 : 2.25}
+                  className={
+                    edge.inCycle
+                      ? 'animate-dash-flow'
+                      : edge.relation === 'WAITS_FOR'
+                        ? 'animate-wait-dash'
+                        : undefined
+                  }
+                  markerEnd={markerEnd}
+                />
+              </g>
+            ))}
+
+            {/* Edge labels go above every edge so no line is drawn across a label */}
+            {edgeLayouts.map(({ key, label, stroke, text }) => (
+              <g key={`${key}:label`} transform={`translate(${label.cx}, ${label.cy})`} className="pointer-events-none">
+                <rect
+                  x={-label.w / 2}
+                  y={-label.h / 2}
+                  width={label.w}
+                  height={label.h}
+                  rx={6}
+                  fill="#090D16"
+                  fillOpacity={0.94}
+                  stroke={stroke}
+                  strokeOpacity={0.45}
+                  strokeWidth={1}
+                />
+                <text
+                  y={3.5}
+                  textAnchor="middle"
+                  className="text-[10.5px] font-sans font-medium fill-slate-200"
+                >
+                  {text}
+                </text>
+              </g>
+            ))}
 
             {/* Large, Spacious Worker & Lock Nodes */}
             {positionedNodes.map((node) => {
@@ -317,10 +461,11 @@ export const LockGraphCanvas: React.FC<LockGraphCanvasProps> = ({
                   onMouseLeave={() => setHoveredNodeId((prev) => (prev === node.id ? null : prev))}
                   className="cursor-pointer transition-opacity duration-200 focus:outline-none"
                 >
+                  {node.displayLabel !== node.label && <title>{node.label}</title>}
                   {node.inCycle &&
                     (node.type === 'WORKER' ? (
                       <circle
-                        r={46}
+                        r={node.halfWidth + CYCLE_RING_OFFSET}
                         fill="none"
                         stroke="#f43f5e"
                         strokeWidth={2}
@@ -328,10 +473,10 @@ export const LockGraphCanvas: React.FC<LockGraphCanvasProps> = ({
                       />
                     ) : (
                       <rect
-                        x={-70}
-                        y={-34}
-                        width={140}
-                        height={68}
+                        x={-(node.halfWidth + CYCLE_RING_OFFSET)}
+                        y={-(node.halfHeight + CYCLE_RING_OFFSET)}
+                        width={2 * (node.halfWidth + CYCLE_RING_OFFSET)}
+                        height={2 * (node.halfHeight + CYCLE_RING_OFFSET)}
                         rx={14}
                         fill="none"
                         stroke="#f43f5e"
@@ -342,7 +487,7 @@ export const LockGraphCanvas: React.FC<LockGraphCanvasProps> = ({
 
                   {node.type === 'WORKER' ? (
                     <circle
-                      r={38}
+                      r={node.halfWidth}
                       fill={fillColor}
                       stroke={strokeColor}
                       strokeWidth={isHighlighted || node.inCycle ? 3 : 2.25}
@@ -356,10 +501,10 @@ export const LockGraphCanvas: React.FC<LockGraphCanvasProps> = ({
                     />
                   ) : (
                     <rect
-                      x={-62}
-                      y={-27}
-                      width={124}
-                      height={54}
+                      x={-node.halfWidth}
+                      y={-node.halfHeight}
+                      width={2 * node.halfWidth}
+                      height={2 * node.halfHeight}
                       rx={12}
                       fill={fillColor}
                       stroke={strokeColor}
@@ -373,7 +518,7 @@ export const LockGraphCanvas: React.FC<LockGraphCanvasProps> = ({
                     textAnchor="middle"
                     className="text-xs font-mono font-bold fill-slate-100 pointer-events-none"
                   >
-                    {node.label}
+                    {node.displayLabel}
                   </text>
                   <text
                     y={13}
@@ -407,9 +552,11 @@ export const LockGraphCanvas: React.FC<LockGraphCanvasProps> = ({
             </span>
           </div>
         )}
+      </div>
 
-        {/* Simple 3-Item Legend in the Bottom-Left Corner */}
-        <div className="absolute bottom-4 left-4 flex flex-wrap items-center gap-4 px-4 py-2.5 rounded-xl bg-slate-900/90 border border-slate-800/70 backdrop-blur-md text-xs text-slate-200 pointer-events-none shadow-lg">
+      {/* Legend sits below the canvas rather than over it, so it never covers a node */}
+      <div className="px-6 py-3 border-t border-slate-800/60 bg-slate-950/40">
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-slate-200">
           <span className="flex items-center gap-2">
             <span className="w-3 h-3 rounded-full bg-sky-400 inline-block" />
             Worker / Service
